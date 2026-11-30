@@ -23,6 +23,7 @@ export default function AdminPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [expanded, setExpanded] = useState(null);
+  const [shipmentLoading, setShipmentLoading] = useState({});
 
   useEffect(() => {
     (async () => {
@@ -44,6 +45,31 @@ export default function AdminPage() {
     await fetch(`/api/admin/order/${order_id}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status }) });
     reload();
   };
+  const createShipment = async (order_id) => {
+  if (!window.confirm('Create a Shadowfax shipment for this order?')) return;
+
+  setShipmentLoading(prev => ({ ...prev, [order_id]: true }));
+
+  try {
+    const response = await fetch(
+      `/api/admin/order/${encodeURIComponent(order_id)}/shipment`,
+      { method: 'POST' }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || 'Shipment creation failed');
+    }
+
+    await reload();
+    alert(`Shipment created successfully! AWB: ${data.awb_number}`);
+  } catch (error) {
+    alert(error.message);
+  } finally {
+    setShipmentLoading(prev => ({ ...prev, [order_id]: false }));
+  }
+};
 
   const logout = async () => { await fetch('/api/admin/logout', { method: 'POST' }); router.push('/admin/login'); };
 
@@ -78,6 +104,12 @@ export default function AdminPage() {
         <div className="flex gap-2 flex-wrap">
           <button onClick={() => location.reload()} className="flex items-center gap-2 bg-white border border-beige rounded-full px-4 py-2 hover:bg-beige/50"><RefreshCw className="w-4 h-4" /> Refresh</button>
           <a href="/api/admin/csv" className="flex items-center gap-2 bg-forest text-cream rounded-full px-4 py-2 hover:bg-olive"><Download className="w-4 h-4" /> CSV</a>
+          <a
+  href="/api/admin/orders/export/shadowfax"
+  className="flex items-center gap-2 bg-olive text-cream rounded-full px-4 py-2 hover:bg-forest"
+>
+  <Download className="w-4 h-4" /> Shadowfax Excel
+</a>
           <button onClick={logout} className="flex items-center gap-2 bg-white border border-beige rounded-full px-4 py-2 hover:bg-terracotta hover:text-cream"><LogOut className="w-4 h-4" /> Logout</button>
         </div>
       </motion.div>
@@ -165,6 +197,23 @@ export default function AdminPage() {
                                   <div className="text-forest">{o.name}<br/>{o.address}, {o.city} — {o.pincode}<br/><span className="text-moss">{o.phone} · {o.email}</span></div>
                                   {o.notes && <div className="mt-2 italic text-moss">Note: {o.notes}</div>}
                                   {o.razorpay_payment_id && <div className="mt-2 text-xs">Razorpay Payment ID: <code className="bg-beige/40 px-1.5 py-0.5 rounded">{o.razorpay_payment_id}</code></div>}
+                                  <div className="mt-4">
+  {o.shipping?.awb_number ? (
+    <div className="text-sm text-olive font-semibold">
+      Shadowfax AWB: {o.shipping.awb_number}
+    </div>
+  ) : (
+    (String(o.payment_method).toUpperCase() === 'COD' || o.payment_status === 'paid') && (
+      <button
+        onClick={() => createShipment(o.order_id)}
+        disabled={!!shipmentLoading[o.order_id]}
+        className="bg-forest text-cream rounded-full px-4 py-2 text-xs hover:bg-olive disabled:opacity-50"
+      >
+        {shipmentLoading[o.order_id] ? 'Creating shipment...' : 'Create Shadowfax Shipment'}
+      </button>
+    )
+  )}
+</div>
                                 </div>
                               </div>
                             </td>
@@ -204,6 +253,21 @@ export default function AdminPage() {
                         {(o.items || []).map((i, k) => <div key={k} className="flex justify-between"><span className="truncate"><b>{i.name}</b> <span className="text-moss">({i.weight})</span> × {i.qty}</span><span className="font-semibold ml-2">₹{i.price * i.qty}</span></div>)}
                       </div>
                       <div className="text-forest text-xs"><b>Delivery:</b> {o.address}, {o.city} — {o.pincode}</div>
+                      {o.shipping?.awb_number ? (
+  <div className="mt-3 text-sm text-olive font-semibold">
+    Shadowfax AWB: {o.shipping.awb_number}
+  </div>
+) : (
+  (String(o.payment_method).toUpperCase() === 'COD' || o.payment_status === 'paid') && (
+    <button
+      onClick={() => createShipment(o.order_id)}
+      disabled={!!shipmentLoading[o.order_id]}
+      className="mt-3 w-full bg-forest text-cream rounded-full px-4 py-2 text-xs disabled:opacity-50"
+    >
+      {shipmentLoading[o.order_id] ? 'Creating shipment...' : 'Create Shadowfax Shipment'}
+    </button>
+  )
+)}
                       <select value={o.status} onChange={(e) => updateStatus(o.order_id, e.target.value)} className="mt-3 w-full text-xs rounded-full bg-white border border-beige px-3 py-2">
                         {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
                       </select>

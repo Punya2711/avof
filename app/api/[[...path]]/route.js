@@ -1,4 +1,6 @@
+import { createShadowfaxForwardOrder } from '@/lib/shadowfax';
 import { NextResponse } from 'next/server';
+import { createShadowfaxExcel } from "@/lib/shadowfaxExcel";
 import { v4 as uuidv4 } from 'uuid';
 import { cookies } from 'next/headers';
 import { PRODUCTS, CATEGORIES, getProductById, getGroupedProducts, getVariants } from '@/lib/products';
@@ -70,6 +72,37 @@ async function GET(request, { params }) {
       const admin = await getCurrentAdmin();
       return json({ admin });
     }
+
+if (path === 'admin/orders/export/shadowfax') {
+  const admin = await getCurrentAdmin();
+  if (!admin) return json({ error: 'Unauthorized' }, 401);
+
+  const db = await getDb();
+
+  const orders = await db.collection('orders')
+    .find({
+      status: { $nin: ['cancelled', 'canceled'] },
+      $or: [
+        { payment_method: 'COD' },
+        { payment_status: 'paid' },
+        { payment_status: 'cod' }
+      ]
+    })
+    .sort({ created_at: -1 })
+    .toArray();
+
+  const buffer = await createShadowfaxExcel(orders);
+
+  return new Response(buffer, {
+    headers: {
+      'Content-Type':
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition':
+        'attachment; filename="avani-shadowfax-orders.xlsx"',
+    },
+  });
+}
+
     if (path === 'admin/orders') {
       const admin = await getCurrentAdmin();
       if (!admin) return json({ error: 'Unauthorized' }, 401);
@@ -168,6 +201,213 @@ async function POST(request, { params }) {
       await db.collection('orders').updateOne({ order_id }, { $set: { status: body.status } });
       return json({ ok: true });
     }
+
+    // ===== SHADOWFAX SHIPMENT CREATION =====
+    if (path.startsWith('admin/order/') && path.endsWith('/shipment')) {
+      const admin = await getCurrentAdmin();
+      if (!admin) return json({ error: 'Unauthorized' }, 401);
+
+      const order_id = decodeURIComponent(path.split('/')[2] || '');
+      if (!order_id) return json({ error: 'Order ID required' }, 400);
+
+      const db = await getDb();
+      const orders = db.collection('orders');
+      const order = await orders.findOne({ order_id });
+
+      if (!order) return json({ error: 'Order not found' }, 404);
+
+      if (order.shipping?.awb_number) {
+        return json({
+          error: 'Shipment already exists',
+          awb_number: order.shipping.awb_number,
+        }, 409);
+      }
+
+      const isCOD = order.payment_method === 'COD';
+      const isPaid = order.payment_status === 'paid';
+
+      if (!isCOD && !isPaid) {
+        return json({ error: 'Order payment is not confirmed' }, 400);
+      }
+
+      const requiredEnv = [
+        'SHADOWFAX_PICKUP_NAME',
+        'SHADOWFAX_PICKUP_CONTACT',
+        'SHADOWFAX_PICKUP_ADDRESS',
+        'SHADOWFAX_PICKUP_CITY',
+        'SHADOWFAX_PICKUP_PINCODE',
+      ];
+
+      const missing = requiredEnv.filter(key => !process.env[key]);
+      if (missing.length) {
+        return json({
+          error: `Missing Shadowfax configuration: ${missing.join(', ')}`,
+        }, 500);
+      }
+
+      const pickupPincode = Number(process.env.SHADOWFAX_PICKUP_PINCODE);
+      const customerPincode = Number(order.pincode);
+      const customerPhone = String(order.phone || '').replace(/\s/g, '');
+
+      if (!/^[1-9]\d{5}$/.test(String(pickupPincode))) {
+        return json({ error: 'Invalid warehouse PIN code configuration' }, 500);
+      }
+
+      if (!/^[1-9]\d{5}$/.test(String(customerPincode))) {
+        return json({ error: 'Customer PIN code is invalid' }, 400);
+      }
+
+      if (!/^\+?\d{10,14}$/.test(customerPhone)) {
+        return json({ error: 'Customer phone number is invalid' }, 400);
+      }
+
+      if (!order.name || !order.address || !order.city) {
+        return json({ error: 'Customer name, address and city are required' }, 400);
+      }
+
+      if (!Array.isArray(order.items) || order.items.length === 0) {
+        return json({ error: 'Order has no products' }, 400);
+      }
+
+      const productValue = Number(order.subtotal || 0) - Number(order.discount || 0);
+
+      if (!Number.isFinite(productValue) || productValue < 0) {
+        return json({ error: 'Invalid product value' }, 400);
+      }
+
+      if (productValue >= 50000) {
+        return json({
+          error: 'Orders of ₹50,000 or more need an e-way bill and seller GSTIN before shipment creation.',
+        }, 400);
+      }
+
+      const productDetails = order.items.map((item, index) => ({
+        sku_name: `${item.name}${item.weight ? ` - ${item.weight}` : ''}`,
+        sku_id: `${order.order_id}-${index + 1}`,
+        price: Number(item.price),
+        additional_details: {
+          quantity: Number(item.qty),
+        },
+      }));
+
+      if (productDetails.some(item =>
+        !item.sku_name || !Number.isFinite(item.price) ||
+        item.price < 0 || !Number.isFinite(item.additional_details.quantity) ||
+        item.additional_details.quantity < 1
+      )) {
+        return json({ error: 'One or more order items have invalid details' }, 400);
+      }
+
+      // Atomically reserve this order to prevent concurrent shipment creation.
+      const claim = await orders.updateOne(
+        {
+          order_id,
+          'shipping.awb_number': { $exists: false },
+          'shipping.status': { $nin: ['creating', 'created'] },
+        },
+        {
+          $set: {
+            shipping: {
+              provider: 'shadowfax',
+              status: 'creating',
+              client_order_id: order_id,
+              updated_at: new Date().toISOString(),
+            },
+          },
+        }
+      );
+
+      if (!claim.modifiedCount) {
+        return json({
+          error: 'Shipment creation is already in progress or has already been attempted. Check the order before retrying.',
+        }, 409);
+      }
+
+      const pickup = {
+        pickup_type: 'warehouse',
+        name: process.env.SHADOWFAX_PICKUP_NAME,
+        contact: process.env.SHADOWFAX_PICKUP_CONTACT,
+        address_line_1: process.env.SHADOWFAX_PICKUP_ADDRESS,
+        city: process.env.SHADOWFAX_PICKUP_CITY,
+        pincode: pickupPincode,
+      };
+
+      const payload = {
+        order_type: 'warehouse',
+
+        customer_details: {
+          name: order.name,
+          contact: customerPhone,
+          address_line_1: order.address,
+          city: order.city,
+          pincode: customerPincode,
+        },
+
+        order_details: {
+          client_order_id: order_id,
+          product_value: productValue,
+          total_amount: Number(order.total),
+          payment_mode: isCOD ? 'cod' : 'prepaid',
+          cod_amount: isCOD ? Number(order.total) : 0,
+          order_service: 'Regular',
+        },
+
+        pickup_details: pickup,
+
+        return_details: {
+          return_type: 'origin',
+          address_line_1: process.env.SHADOWFAX_PICKUP_ADDRESS,
+          city: process.env.SHADOWFAX_PICKUP_CITY,
+          pincode: pickupPincode,
+          name: process.env.SHADOWFAX_PICKUP_NAME,
+          contact: process.env.SHADOWFAX_PICKUP_CONTACT,
+        },
+
+        product_details: productDetails,
+      };
+
+      try {
+        const shipment = await createShadowfaxForwardOrder(payload);
+
+        await orders.updateOne(
+          { order_id },
+          {
+            $set: {
+              'shipping.provider': 'shadowfax',
+              'shipping.status': shipment.status || 'new',
+              'shipping.awb_number': shipment.awb_number,
+              'shipping.shadowfax_order_id': shipment.id,
+              'shipping.client_order_id': order_id,
+              'shipping.created_at': new Date().toISOString(),
+              'shipping.updated_at': new Date().toISOString(),
+            },
+          }
+        );
+
+        return json({
+          ok: true,
+          message: 'Shadowfax shipment created',
+          awb_number: shipment.awb_number,
+          shipment,
+        });
+
+      } catch (error) {
+        await orders.updateOne(
+          { order_id },
+          {
+            $set: {
+              'shipping.status': 'failed',
+              'shipping.last_error': error.message,
+              'shipping.updated_at': new Date().toISOString(),
+            },
+          }
+        );
+
+        console.error('[Shadowfax] shipment creation failed:', error);
+        return json({ error: error.message }, 502);
+      }
+    }
+
 
     // ===== ORDERS =====
     if (path === 'orders') {
