@@ -410,30 +410,144 @@ async function POST(request, { params }) {
 
 
     // ===== ORDERS =====
-    if (path === 'orders') {
-      const user = await getCurrentUser();
-      const order_id = 'AVN-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
-      const order = {
-        order_id,
-        user_id: user ? user.user_id : null,
-        name: body.name, phone: body.phone, email: body.email,
-        address: body.address, city: body.city, pincode: body.pincode, notes: body.notes || '',
-        items: body.items || [], subtotal: body.subtotal, delivery: body.delivery,
-        discount: body.discount || 0, total: body.total,
-        payment_method: body.payment_method || 'COD',
-        payment_status: body.payment_method === 'COD' ? 'cod' : 'pending',
-        status: 'placed',
-        razorpay_order_id: body.razorpay_order_id || null,
-        razorpay_payment_id: body.razorpay_payment_id || null,
-        created_at: new Date().toISOString(),
-        _id: uuidv4(),
-      };
-      const db = await getDb();
-      await db.collection('orders').insertOne(order);
-      // Fire and forget email — don't block order on email failures
-      sendOrderEmails(order).catch(e => console.error('[email] fail', e));
-      return json({ ok: true, order_id, order });
-    }
+    
+// ===== ORDERS =====
+if (path === 'orders') {
+  // Require login before accepting an order
+  const user = await getCurrentUser();
+
+  if (!user) {
+    return json({ ok: false, error: 'Please log in to place an order' }, 401);
+  }
+
+  const {
+    name,
+    phone,
+    email,
+    address,
+    city,
+    pincode,
+    notes,
+    items,
+    subtotal,
+    delivery,
+    total,
+    payment_method,
+  } = body;
+
+  // Validate customer details
+  if (!name || !phone || !email || !address || !city || !pincode) {
+    return json({ ok: false, error: 'Please provide all required delivery details' }, 400);
+  }
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return json({ ok: false, error: 'Your cart is empty' }, 400);
+  }
+
+  // Only allow the payment methods currently supported
+  if (!['COD', 'UPI_DEMO'].includes(payment_method)) {
+    return json({ ok: false, error: 'Invalid payment method' }, 400);
+  }
+
+  // Validate order items
+  const validItems = items.every(item =>
+    item.id &&
+    item.name &&
+    Number.isFinite(Number(item.price)) &&
+    Number(item.price) >= 0 &&
+    Number.isInteger(Number(item.qty)) &&
+    Number(item.qty) > 0
+  );
+
+  if (!validItems) {
+    return json({ ok: false, error: 'Invalid product details in your order' }, 400);
+  }
+
+  const orderSubtotal = Number(subtotal);
+  const orderDelivery = Number(delivery);
+  const orderTotal = Number(total);
+
+  const calculatedSubtotal = items.reduce(
+    (sum, item) => sum + Number(item.price) * Number(item.qty),
+    0
+  );
+
+  if (
+    !Number.isFinite(orderSubtotal) ||
+    !Number.isFinite(orderDelivery) ||
+    !Number.isFinite(orderTotal) ||
+    Math.abs(orderSubtotal - calculatedSubtotal) > 0.01 ||
+    Math.abs(orderTotal - (orderSubtotal + orderDelivery)) > 0.01
+  ) {
+    return json({ ok: false, error: 'Invalid order amount' }, 400);
+  }
+
+  const isDemo = payment_method === 'UPI_DEMO';
+
+  const order_id =
+    'AVN-' +
+    Date.now().toString(36).toUpperCase() +
+    '-' +
+    Math.random().toString(36).slice(2, 6).toUpperCase();
+
+  const order = {
+    order_id,
+
+    // Always associate the order with the authenticated user
+    user_id: user.user_id,
+
+    name,
+    phone,
+    email,
+    address,
+    city,
+    pincode,
+    notes: notes || '',
+
+    items,
+    subtotal: orderSubtotal,
+    delivery: orderDelivery,
+    discount: 0,
+    total: orderTotal,
+
+    payment_method: isDemo ? 'UPI_DEMO' : 'COD',
+
+    // A demo QR is NOT proof of an actual payment
+    payment_status: isDemo ? 'demo' : 'cod',
+
+    status: 'placed',
+
+    razorpay_order_id: null,
+    razorpay_payment_id: null,
+
+    created_at: new Date().toISOString(),
+    _id: uuidv4(),
+  };
+
+  const db = await getDb();
+
+  await db.collection('orders').insertOne(order);
+
+  // Only send normal order confirmation emails for COD orders.
+  // Demo orders are stored for testing without notifying customers.
+  if (!isDemo) {
+    sendOrderEmails(order).catch(e =>
+      console.error('[email] fail', e)
+    );
+  }
+
+  console.log(
+    `[orders] ${isDemo ? 'DEMO' : 'COD'} order saved:`,
+    order_id
+  );
+
+  return json({
+    ok: true,
+    order_id,
+    order,
+  });
+}
+
 
     // ===== RAZORPAY =====
     if (path === 'razorpay/order') {
