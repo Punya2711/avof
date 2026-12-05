@@ -17,6 +17,7 @@ import {
   Zap,
   Check,
 } from 'lucide-react';
+import { useAuth } from '@/lib/auth-context';
 
 import {
   getProductById,
@@ -31,6 +32,7 @@ export default function ProductPage({ params }) {
   const { id } = params;
   const baseProduct = getProductById(id);
   const { add } = useCart();
+  const { user, loading } = useAuth();
   const router = useRouter();
 
   const variants = useMemo(
@@ -87,10 +89,29 @@ export default function ProductPage({ params }) {
 
   const product = selected;
 
-  const buyNow = () => {
-    add(product, qty);
-    router.push('/checkout');
-  };
+  const requireLogin = () => {
+  if (loading) return false;
+
+  if (!user) {
+    router.push('/login');
+    return false;
+  }
+
+  return true;
+};
+
+const buyNow = () => {
+  if (!requireLogin()) return;
+
+  add(product, qty);
+  router.push('/checkout');
+};
+
+const handleAddToCart = () => {
+  if (!requireLogin()) return;
+
+  add(product, qty);
+};
 
   const gallery = product.gallery?.length
     ? product.gallery
@@ -336,7 +357,8 @@ export default function ProductPage({ params }) {
 
             <button
               type="button"
-              onClick={() => add(product, qty)}
+              onClick={handleAddToCart}
+disabled={loading}
               className="btn-glow flex min-w-[150px] flex-1 items-center justify-center gap-2 rounded-full bg-forest px-6 py-3.5 font-semibold text-cream transition hover:bg-olive"
             >
               <ShoppingCart className="h-4 w-4" />
@@ -346,6 +368,7 @@ export default function ProductPage({ params }) {
             <button
               type="button"
               onClick={buyNow}
+              disabled={loading}
               className="btn-glow flex min-w-[150px] flex-1 items-center justify-center gap-2 rounded-full bg-gold px-6 py-3.5 font-bold text-forestDark transition hover:bg-cream"
             >
               <Zap className="h-4 w-4" />

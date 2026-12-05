@@ -4,6 +4,7 @@ import { Suspense, useState, useEffect, useMemo } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Filter, Search, X } from 'lucide-react';
+import { useAuth } from '@/lib/auth-context';
 
 import {
   PRODUCTS,
@@ -18,6 +19,13 @@ const ALL_GROUPED = getGroupedProducts();
 function ShopInner() {
   const sp = useSearchParams();
   const router = useRouter();
+  const { user, loading } = useAuth();
+
+useEffect(() => {
+  if (!loading && !user) {
+    router.replace('/login');
+  }
+}, [user, loading, router]);
 
   const [q, setQ] = useState(sp.get('q') || '');
   const [cat, setCat] = useState(sp.get('category') || 'all');
@@ -114,8 +122,16 @@ function ShopInner() {
     router.replace('/shop');
   };
 
+  if (loading || !user) {
   return (
-    <div className="bg-cream min-h-screen">
+    <div className="min-h-screen bg-cream flex items-center justify-center text-forest">
+      Checking your account...
+    </div>
+  );
+}
+
+return (
+  <div className="bg-cream min-h-screen">
 
       {/* ======================================================
           SHOP BANNER

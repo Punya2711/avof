@@ -5,7 +5,11 @@ import { v4 as uuidv4 } from 'uuid';
 import { cookies } from 'next/headers';
 import { PRODUCTS, CATEGORIES, getProductById, getGroupedProducts, getVariants } from '@/lib/products';
 import { getDb, hashPassword, comparePassword, signToken, verifyToken, setAuthCookie, clearAuthCookie, getCurrentUser, getCurrentAdmin, ensureSeedAdmin } from '@/lib/auth';
-import { sendOrderEmails } from '@/lib/email';
+import {
+  sendOrderEmails,
+  sendWelcomeEmail,
+  sendLoginAlertEmail,
+} from '@/lib/email';
 import { createRzpOrder, verifySignature, RAZORPAY_ENABLED, RAZORPAY_KEY_ID } from '@/lib/razorpay';
 
 function json(data, status = 200) { return NextResponse.json(data, { status }); }
@@ -146,32 +150,109 @@ async function POST(request, { params }) {
 
     // ===== USER AUTH =====
     if (path === 'auth/signup') {
-      const { name, email, password, phone } = body;
-      if (!name || !email || !password) return json({ error: 'Name, email & password required' }, 400);
-      if (password.length < 6) return json({ error: 'Password must be at least 6 characters' }, 400);
-      const db = await getDb();
-      const lower = email.toLowerCase();
-      const exists = await db.collection('users').findOne({ email: lower });
-      if (exists) return json({ error: 'Email already registered' }, 400);
-      const user_id = uuidv4();
-      const password_hash = await hashPassword(password);
-      await db.collection('users').insertOne({ _id: uuidv4(), user_id, name, email: lower, phone: phone || '', password_hash, created_at: new Date().toISOString() });
-      const token = signToken({ uid: user_id, role: 'user' });
-      setAuthCookie(token);
-      return json({ ok: true, user: { user_id, name, email: lower, phone: phone || '' } });
-    }
+  const { name, email, password, phone } = body;
+
+  if (!name || !email || !password) {
+    return json({ error: 'Name, email & password required' }, 400);
+  }
+
+  if (password.length < 6) {
+    return json({ error: 'Password must be at least 6 characters' }, 400);
+  }
+
+  const db = await getDb();
+  const lower = email.trim().toLowerCase();
+
+  const exists = await db.collection('users').findOne({
+    email: lower,
+  });
+
+  if (exists) {
+    return json({ error: 'Email already registered' }, 400);
+  }
+
+  const user_id = uuidv4();
+  const password_hash = await hashPassword(password);
+
+  const user = {
+    _id: uuidv4(),
+    user_id,
+    name: name.trim(),
+    email: lower,
+    phone: phone || '',
+    password_hash,
+    created_at: new Date().toISOString(),
+  };
+
+  await db.collection('users').insertOne(user);
+
+  const token = signToken({
+    uid: user_id,
+    role: 'user',
+  });
+
+  setAuthCookie(token);
+
+  // Send welcome email without delaying signup.
+  sendWelcomeEmail(user).catch(error =>
+    console.error('[email] welcome email failed:', error)
+  );
+
+  return json({
+    ok: true,
+    user: {
+      user_id,
+      name: user.name,
+      email: lower,
+      phone: user.phone,
+    },
+  });
+}
     if (path === 'auth/login') {
-      const { email, password } = body;
-      if (!email || !password) return json({ error: 'Email & password required' }, 400);
-      const db = await getDb();
-      const u = await db.collection('users').findOne({ email: email.toLowerCase() });
-      if (!u) return json({ error: 'Invalid credentials' }, 401);
-      const ok = await comparePassword(password, u.password_hash);
-      if (!ok) return json({ error: 'Invalid credentials' }, 401);
-      const token = signToken({ uid: u.user_id, role: 'user' });
-      setAuthCookie(token);
-      return json({ ok: true, user: { user_id: u.user_id, name: u.name, email: u.email, phone: u.phone || '' } });
-    }
+  const { email, password } = body;
+
+  if (!email || !password) {
+    return json({ error: 'Email & password required' }, 400);
+  }
+
+  const db = await getDb();
+
+  const u = await db.collection('users').findOne({
+    email: email.trim().toLowerCase(),
+  });
+
+  if (!u) {
+    return json({ error: 'Invalid credentials' }, 401);
+  }
+
+  const ok = await comparePassword(password, u.password_hash);
+
+  if (!ok) {
+    return json({ error: 'Invalid credentials' }, 401);
+  }
+
+  const token = signToken({
+    uid: u.user_id,
+    role: 'user',
+  });
+
+  setAuthCookie(token);
+
+  // Send login security notification.
+  sendLoginAlertEmail(u).catch(error =>
+    console.error('[email] login alert failed:', error)
+  );
+
+  return json({
+    ok: true,
+    user: {
+      user_id: u.user_id,
+      name: u.name,
+      email: u.email,
+      phone: u.phone || '',
+    },
+  });
+}
     if (path === 'auth/logout') {
       clearAuthCookie('avani_token');
       return json({ ok: true });

@@ -5,9 +5,24 @@ import Link from 'next/link';
 import { motion } from 'framer-motion';
 import { ShoppingCart, Star } from 'lucide-react';
 import { useCart } from '@/lib/cart-context';
+import { useRouter } from 'next/navigation';
+import { useAuth } from '@/lib/auth-context';
 
 export default function ProductCard({ p, index = 0 }) {
   const { add } = useCart();
+  const { user, loading } = useAuth();
+  const router = useRouter();
+
+  const handleAddToCart = () => {
+    if (loading) return;
+
+    if (!user) {
+      router.push('/login');
+      return;
+    }
+
+    add(p, 1);
+  };
 
   return (
     <motion.div
@@ -123,7 +138,8 @@ export default function ProductCard({ p, index = 0 }) {
             <button
               type="button"
               aria-label={`Add ${p.name} to cart`}
-              onClick={() => add(p, 1)}
+              onClick={handleAddToCart}
+disabled={loading}
               className="group/btn flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-forest text-cream transition hover:bg-olive"
             >
               <ShoppingCart className="h-4 w-4 transition-transform group-hover/btn:scale-110" />

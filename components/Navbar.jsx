@@ -1,7 +1,9 @@
+
 'use client';
 
 import Link from 'next/link';
 import { useState, useEffect } from 'react';
+import { usePathname } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   ShoppingCart,
@@ -27,6 +29,8 @@ const LINKS = [
 ];
 
 export default function Navbar() {
+  const pathname = usePathname();
+
   const { count } = useCart();
   const { user, logout } = useAuth();
 
@@ -43,13 +47,17 @@ export default function Navbar() {
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
 
+  // Never show customer navigation inside the admin panel.
+  if (pathname.startsWith('/admin')) {
+    return null;
+  }
+
   return (
     <>
       {/* Top announcement bar */}
       <div className="bg-forest text-cream text-xs py-2 px-4 text-center relative overflow-hidden">
         <div className="flex items-center justify-center gap-2 animate-pulse">
           <Leaf className="w-3 h-3" />
-
           <span>
             Free delivery on orders above ₹999 • 100% Organic • Direct from
             Karnataka farmers
@@ -62,39 +70,19 @@ export default function Navbar() {
         initial={{ y: -80 }}
         animate={{ y: 0 }}
         className={`sticky top-0 z-50 transition-all duration-500 ${
-          scrolled
-            ? 'glass shadow-lg py-2'
-            : 'bg-cream py-4'
+          scrolled ? 'glass shadow-lg py-2' : 'bg-cream py-4'
         }`}
       >
         <div className="container flex items-center justify-between gap-6">
 
-          {/* LOGO */}
-          <Link
-            href="/"
-            className="flex items-center group"
-          >
+          {/* Logo */}
+          <Link href="/" className="flex items-center group">
             <img
               src="/products/logo.png"
               alt="Avani Organics"
               className="h-12 w-auto object-contain transition-transform duration-300 group-hover:scale-105"
             />
           </Link>
-
-          {/* Desktop Navigation */}
-          <nav className="hidden lg:flex items-center gap-7">
-            {LINKS.map((l) => (
-              <Link
-                key={l.label}
-                href={l.href}
-                className="relative text-sm font-medium text-forest/80 hover:text-forest transition group"
-              >
-                {l.label}
-
-                <span className="absolute -bottom-1 left-0 w-0 h-[2px] bg-olive group-hover:w-full transition-all duration-300" />
-              </Link>
-            ))}
-          </nav>
 
           {/* Right side controls */}
           <div className="flex items-center gap-3">
@@ -128,7 +116,7 @@ export default function Navbar() {
               )}
             </Link>
 
-            {/* User section */}
+            {/* Desktop User section */}
             <div className="hidden md:block relative">
               {user ? (
                 <>
@@ -137,11 +125,11 @@ export default function Navbar() {
                     className="flex items-center gap-2 pl-1 pr-3 py-1 rounded-full hover:bg-beige/60 transition"
                   >
                     <span className="w-7 h-7 rounded-full bg-forest text-cream flex items-center justify-center text-xs font-bold">
-                      {user.name[0]?.toUpperCase()}
+                      {user.name?.[0]?.toUpperCase()}
                     </span>
 
                     <span className="text-xs font-medium text-forest hidden lg:block">
-                      {user.name.split(' ')[0]}
+                      {user.name?.split(' ')[0]}
                     </span>
                   </button>
 
@@ -200,6 +188,7 @@ export default function Navbar() {
             <button
               onClick={() => setOpen(true)}
               className="lg:hidden w-9 h-9 rounded-full hover:bg-beige/60 flex items-center justify-center"
+              aria-label="Open menu"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -215,12 +204,13 @@ export default function Navbar() {
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'tween' }}
-            className="fixed inset-0 z-[60] bg-forest text-cream p-8"
+            className="fixed inset-0 z-[60] bg-forest text-cream p-8 overflow-y-auto"
           >
             {/* Close button */}
             <button
               onClick={() => setOpen(false)}
               className="absolute top-6 right-6"
+              aria-label="Close menu"
             >
               <X className="w-6 h-6" />
             </button>
@@ -237,6 +227,56 @@ export default function Navbar() {
                   {l.label}
                 </Link>
               ))}
+
+              {/* Mobile authentication */}
+              <div className="border-t border-cream/20 pt-6 mt-2 flex flex-col gap-5">
+                {user ? (
+                  <>
+                    <div className="text-sm text-cream/70">
+                      Signed in as{' '}
+                      <span className="text-gold">{user.name}</span>
+                    </div>
+
+                    <Link
+                      href="/account"
+                      onClick={() => setOpen(false)}
+                      className="flex items-center gap-3 text-lg hover:text-gold"
+                    >
+                      <Package className="w-5 h-5" />
+                      My Orders
+                    </Link>
+
+                    <button
+                      onClick={async () => {
+                        setOpen(false);
+                        await logout();
+                      }}
+                      className="flex items-center gap-3 text-lg text-red-300 hover:text-red-200"
+                    >
+                      <LogOut className="w-5 h-5" />
+                      Logout
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <Link
+                      href="/login"
+                      onClick={() => setOpen(false)}
+                      className="text-xl font-semibold text-gold"
+                    >
+                      Login →
+                    </Link>
+
+                    <Link
+                      href="/signup"
+                      onClick={() => setOpen(false)}
+                      className="text-xl hover:text-gold"
+                    >
+                      Create an Account →
+                    </Link>
+                  </>
+                )}
+              </div>
             </div>
           </motion.div>
         )}

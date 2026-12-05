@@ -34,10 +34,10 @@ function loadRazorpayScript() {
 
 export default function CheckoutPage() {
   const { items, subtotal, clear, hydrated } = useCart();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const router = useRouter();
 
-  const delivery = subtotal > 999 ? 0 : 60;
+  const delivery = subtotal > 999 || subtotal === 0 ? 0 : 60;
   const total = subtotal + delivery;
 
   const [loading, setLoading] = useState(false);
@@ -70,6 +70,12 @@ export default function CheckoutPage() {
       }));
     }
   }, [user]);
+
+  useEffect(() => {
+  if (!authLoading && !user) {
+    router.replace('/login?next=/checkout');
+  }
+}, [authLoading, user, router]);
 
   const validate = () => {
     const errors = [];
@@ -270,6 +276,14 @@ export default function CheckoutPage() {
     }
   };
 
+  if (authLoading || !user) {
+  return (
+    <div className="min-h-screen flex items-center justify-center text-moss">
+      Checking your account...
+    </div>
+  );
+}
+
   if (!hydrated) {
     return (
       <div className="py-32 text-center text-moss">
@@ -303,14 +317,14 @@ export default function CheckoutPage() {
 
       <form
         onSubmit={submit}
-        className="grid lg:grid-cols-[1fr_380px] gap-8 mt-8"
+        className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_380px] gap-5 sm:gap-8 mt-6 sm:mt-8"
       >
         <div className="space-y-6">
           {/* DELIVERY DETAILS */}
           <motion.div
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
-            className="bg-white border border-beige rounded-2xl p-6"
+            className="min-w-0 bg-white border border-beige rounded-2xl p-4 sm:p-6"
           >
             <div className="font-display text-2xl text-forest mb-5">
               1. Delivery Details
@@ -385,7 +399,7 @@ export default function CheckoutPage() {
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ delay: 0.1 }}
-            className="bg-white border border-beige rounded-2xl p-6"
+            className="min-w-0 bg-white border border-beige rounded-2xl p-4 sm:p-6"
           >
             <div className="font-display text-2xl text-forest mb-5">
               2. Payment Method
@@ -457,7 +471,7 @@ export default function CheckoutPage() {
         </div>
 
         {/* ORDER SUMMARY */}
-        <aside className="bg-white border border-beige rounded-2xl p-6 h-fit sticky top-28">
+        <aside className="min-w-0 bg-white border border-beige rounded-2xl p-4 sm:p-6 h-fit lg:sticky lg:top-28">
           <div className="font-display text-2xl text-forest mb-5">
             Order Summary
           </div>
