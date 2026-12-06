@@ -1,301 +1,749 @@
-import { createShadowfaxForwardOrder } from '@/lib/shadowfax';
+
 import { NextResponse } from 'next/server';
-import { createShadowfaxExcel } from "@/lib/shadowfaxExcel";
 import { v4 as uuidv4 } from 'uuid';
-import { cookies } from 'next/headers';
-import { PRODUCTS, CATEGORIES, getProductById, getGroupedProducts, getVariants } from '@/lib/products';
-import { getDb, hashPassword, comparePassword, signToken, verifyToken, setAuthCookie, clearAuthCookie, getCurrentUser, getCurrentAdmin, ensureSeedAdmin } from '@/lib/auth';
+
+import { createShadowfaxForwardOrder } from '@/lib/shadowfax';
+import { createShadowfaxExcel } from '@/lib/shadowfaxExcel';
+
+import {
+  PRODUCTS,
+  CATEGORIES,
+  getProductById,
+  getGroupedProducts,
+  getVariants,
+} from '@/lib/products';
+
+import {
+  getDb,
+  hashPassword,
+  comparePassword,
+  signToken,
+  setAuthCookie,
+  clearAuthCookie,
+  getCurrentUser,
+  getCurrentAdmin,
+  ensureSeedAdmin,
+} from '@/lib/auth';
+
 import {
   sendOrderEmails,
   sendWelcomeEmail,
   sendLoginAlertEmail,
 } from '@/lib/email';
-import { createRzpOrder, verifySignature, RAZORPAY_ENABLED, RAZORPAY_KEY_ID } from '@/lib/razorpay';
 
-function json(data, status = 200) { return NextResponse.json(data, { status }); }
+function json(data, status = 200) {
+  return NextResponse.json(data, {
+    status,
+    headers: {
+      'Cache-Control': 'no-store',
+    },
+  });
+}
 
-// Seed admin on first import
-ensureSeedAdmin().catch(e => console.error('seed admin err', e));
+// Seed admin using the configured environment credentials.
+ensureSeedAdmin().catch((error) => {
+  console.error('[admin] seed initialization failed:', error);
+});
+
+// ============================================================
+// HELPERS
+// ============================================================
+
+function sanitizeProduct(product) {
+  if (Array.isArray(product)) {
+    return product.map(sanitizeProduct);
+  }
+
+  if (!product || typeof product !== 'object') {
+    return product;
+  }
+
+  const sanitized = {};
+
+  for (const [key, value] of Object.entries(product)) {
+    // Internal catalogue fields must not be exposed publicly.
+    if (key === 'margin' || key === 'stock_quantity') {
+      continue;
+    }
+
+    sanitized[key] = sanitizeProduct(value);
+  }
+
+  return sanitized;
+}
+
+function validEmail(email) {
+  return (
+    typeof email === 'string' &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+  );
+}
+
+function validIndianPhone(phone) {
+  return (
+    typeof phone === 'string' &&
+    /^[6-9]\d{9}$/.test(phone.replace(/\s/g, ''))
+  );
+}
+
+function validPincode(pincode) {
+  return (
+    typeof pincode === 'string' &&
+    /^[1-9]\d{5}$/.test(pincode.trim())
+  );
+}
+
+// ============================================================
+// GET
+// ============================================================
 
 async function GET(request, { params }) {
   const path = (params?.path || []).join('/');
+
   try {
-    if (path === '' || path === 'health') return json({ ok: true, service: 'avani-organics' });
+    if (path === '' || path === 'health') {
+      return json({
+        ok: true,
+        service: 'avani-organics',
+      });
+    }
+
+    // --------------------------------------------------------
+    // PUBLIC PRODUCTS
+    // --------------------------------------------------------
 
     if (path === 'products') {
       const { searchParams } = new URL(request.url);
-      const cat = searchParams.get('category');
-      const q = (searchParams.get('q') || '').toLowerCase();
+
+      const category = searchParams.get('category');
+      const query = (searchParams.get('q') || '').toLowerCase();
       const sort = searchParams.get('sort') || 'featured';
-      const grouped = searchParams.get('grouped') !== 'false'; // default to grouped
-      let list = grouped ? getGroupedProducts() : [...PRODUCTS];
-      if (cat && cat !== 'all') list = list.filter(p => p.category === cat);
-      if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q));
-      if (sort === 'price-asc') list.sort((a,b) => a.price - b.price);
-      if (sort === 'price-desc') list.sort((a,b) => b.price - a.price);
-      if (sort === 'rating') list.sort((a,b) => b.rating - a.rating);
-      return json({ products: list, total: list.length });
+      const grouped = searchParams.get('grouped') !== 'false';
+
+      let list = grouped
+        ? getGroupedProducts()
+        : [...PRODUCTS];
+
+      if (category && category !== 'all') {
+        list = list.filter((product) => product.category === category);
+      }
+
+      if (query) {
+        list = list.filter((product) =>
+          product.name.toLowerCase().includes(query) ||
+          product.category.toLowerCase().includes(query)
+        );
+      }
+
+      if (sort === 'price-asc') {
+        list.sort((a, b) => a.price - b.price);
+      }
+
+      if (sort === 'price-desc') {
+        list.sort((a, b) => b.price - a.price);
+      }
+
+      if (sort === 'rating') {
+        list.sort((a, b) => b.rating - a.rating);
+      }
+
+      return json({
+        products: sanitizeProduct(list),
+        total: list.length,
+      });
     }
-    if (path === 'categories') return json({ categories: CATEGORIES });
+
+    if (path === 'categories') {
+      return json({
+        categories: CATEGORIES,
+      });
+    }
+
     if (path.startsWith('product/')) {
-      const pid = path.split('/')[1];
-      const p = getProductById(pid);
-      if (!p) return json({ error: 'Not found' }, 404);
-      const variants = getVariants(p.name);
-      const similar = PRODUCTS.filter(x => x.category === p.category && x.name !== p.name).slice(0, 8);
-      // dedupe similar by name (one per group)
+      const productId = path.split('/')[1];
+      const product = getProductById(productId);
+
+      if (!product) {
+        return json({ error: 'Not found' }, 404);
+      }
+
+      const variants = getVariants(product.name);
+
+      const similar = PRODUCTS.filter(
+        (item) =>
+          item.category === product.category &&
+          item.name !== product.name
+      ).slice(0, 8);
+
       const seenNames = new Set();
       const similarDedup = [];
-      for (const s of similar) { if (!seenNames.has(s.name)) { seenNames.add(s.name); similarDedup.push(s); } }
-      return json({ product: p, variants, similar: similarDedup });
+
+      for (const item of similar) {
+        if (!seenNames.has(item.name)) {
+          seenNames.add(item.name);
+          similarDedup.push(item);
+        }
+      }
+
+      return json({
+        product: sanitizeProduct(product),
+        variants: sanitizeProduct(variants),
+        similar: sanitizeProduct(similarDedup),
+      });
     }
+
+    // --------------------------------------------------------
+    // ORDER LOOKUP
+    // --------------------------------------------------------
+
     if (path.startsWith('order/')) {
-      const oid = path.split('/')[1];
+      const orderId = decodeURIComponent(path.slice('order/'.length));
+
+      if (!orderId) {
+        return json({ error: 'Order ID required' }, 400);
+      }
+
+      const user = await getCurrentUser();
+      const admin = await getCurrentAdmin();
+
+      if (!user && !admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
       const db = await getDb();
-      const o = await db.collection('orders').findOne({ order_id: oid });
-      if (!o) return json({ error: 'Not found' }, 404);
-      const { _id, ...rest } = o;
+
+      const query = admin
+        ? { order_id: orderId }
+        : {
+            order_id: orderId,
+            user_id: user.user_id,
+          };
+
+      const order = await db.collection('orders').findOne(query);
+
+      if (!order) {
+        return json({ error: 'Not found' }, 404);
+      }
+
+      const { _id, ...rest } = order;
+
       return json({ order: rest });
     }
 
-    // ===== USER AUTH =====
+    // --------------------------------------------------------
+    // USER AUTH
+    // --------------------------------------------------------
+
     if (path === 'auth/me') {
       const user = await getCurrentUser();
       return json({ user });
     }
+
     if (path === 'auth/orders') {
       const user = await getCurrentUser();
-      if (!user) return json({ error: 'Unauthorized' }, 401);
+
+      if (!user) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
       const db = await getDb();
-      const orders = await db.collection('orders').find({ user_id: user.user_id }).sort({ created_at: -1 }).limit(100).toArray();
-      return json({ orders: orders.map(({ _id, ...rest }) => rest) });
+
+      const orders = await db.collection('orders')
+        .find({ user_id: user.user_id })
+        .sort({ created_at: -1 })
+        .limit(100)
+        .toArray();
+
+      return json({
+        orders: orders.map(({ _id, ...rest }) => rest),
+      });
     }
 
-    // ===== ADMIN AUTH =====
+    // --------------------------------------------------------
+    // ADMIN AUTH
+    // --------------------------------------------------------
+
     if (path === 'admin/me') {
       const admin = await getCurrentAdmin();
       return json({ admin });
     }
 
-if (path === 'admin/orders/export/shadowfax') {
-  const admin = await getCurrentAdmin();
-  if (!admin) return json({ error: 'Unauthorized' }, 401);
+    // --------------------------------------------------------
+    // SHADOWFAX XLSX EXPORT
+    // --------------------------------------------------------
 
-  const db = await getDb();
+    if (path === 'admin/orders/export/shadowfax') {
+      const admin = await getCurrentAdmin();
 
-  const orders = await db.collection('orders')
-    .find({
-      status: { $nin: ['cancelled', 'canceled'] },
-      $or: [
-        { payment_method: 'COD' },
-        { payment_status: 'paid' },
-        { payment_status: 'cod' }
-      ]
-    })
-    .sort({ created_at: -1 })
-    .toArray();
+      if (!admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
 
-  const buffer = await createShadowfaxExcel(orders);
+      const db = await getDb();
 
-  return new Response(buffer, {
-    headers: {
-      'Content-Type':
-        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'Content-Disposition':
-        'attachment; filename="avani-shadowfax-orders.xlsx"',
-    },
-  });
-}
+      const orders = await db.collection('orders')
+        .find({
+          status: { $nin: ['cancelled', 'canceled'] },
+          $or: [
+            { payment_method: 'COD' },
+            { payment_status: 'paid' },
+            { payment_status: 'cod' },
+          ],
+        })
+        .sort({ created_at: -1 })
+        .toArray();
+
+      const buffer = await createShadowfaxExcel(orders);
+
+      return new Response(buffer, {
+        headers: {
+          'Content-Type':
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition':
+            'attachment; filename="avani-shadowfax-orders.xlsx"',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    // --------------------------------------------------------
+    // ADMIN ORDERS
+    // --------------------------------------------------------
 
     if (path === 'admin/orders') {
       const admin = await getCurrentAdmin();
-      if (!admin) return json({ error: 'Unauthorized' }, 401);
+
+      if (!admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
       const db = await getDb();
-      const orders = await db.collection('orders').find({}).sort({ created_at: -1 }).limit(500).toArray();
-      return json({ orders: orders.map(({ _id, ...rest }) => rest) });
+
+      const orders = await db.collection('orders')
+        .find({})
+        .sort({ created_at: -1 })
+        .limit(500)
+        .toArray();
+
+      return json({
+        orders: orders.map(({ _id, ...rest }) => rest),
+      });
     }
+
+    // --------------------------------------------------------
+    // ADMIN USERS
+    // --------------------------------------------------------
+
     if (path === 'admin/users') {
       const admin = await getCurrentAdmin();
-      if (!admin) return json({ error: 'Unauthorized' }, 401);
+
+      if (!admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
       const db = await getDb();
-      const users = await db.collection('users').find({}, { projection: { password_hash: 0 } }).sort({ created_at: -1 }).limit(500).toArray();
-      return json({ users: users.map(({ _id, ...rest }) => rest) });
+
+      const users = await db.collection('users')
+        .find({}, {
+          projection: {
+            password_hash: 0,
+          },
+        })
+        .sort({ created_at: -1 })
+        .limit(500)
+        .toArray();
+
+      return json({
+        users: users.map(({ _id, ...rest }) => rest),
+      });
     }
+
+    // --------------------------------------------------------
+    // ADMIN CSV EXPORT
+    // --------------------------------------------------------
+
     if (path === 'admin/csv') {
       const admin = await getCurrentAdmin();
-      if (!admin) return new Response('Unauthorized', { status: 401 });
+
+      if (!admin) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+
       const db = await getDb();
-      const orders = await db.collection('orders').find({}).sort({ created_at: -1 }).toArray();
-      const head = 'order_id,date,customer_name,email,phone,address,city,pincode,product_name,variant,quantity,unit_price,line_total,payment_method,payment_status,razorpay_payment_id,order_status,order_total\n';
-      const esc = v => `"${(v ?? '').toString().replace(/"/g,'""')}"`;
-      const rows = orders.flatMap(o => {
-        const addr = (o.address || '').replace(/,/g, ' ');
-        const items = (o.items && o.items.length) ? o.items : [{ name: '-', weight: '-', qty: 0, price: 0 }];
-        return items.map(i => [o.order_id, o.created_at, o.name, o.email, o.phone, addr, o.city, o.pincode, i.name, i.weight, i.qty, i.price, (i.price||0)*(i.qty||0), o.payment_method, o.payment_status, o.razorpay_payment_id || '', o.status, o.total].map(esc).join(','));
+
+      const orders = await db.collection('orders')
+        .find({})
+        .sort({ created_at: -1 })
+        .toArray();
+
+      const head =
+        'order_id,date,customer_name,email,phone,address,city,pincode,product_name,variant,quantity,unit_price,line_total,payment_method,payment_status,razorpay_payment_id,order_status,order_total\n';
+
+      const escapeCsv = (value) =>
+        `"${(value ?? '').toString().replace(/"/g, '""')}"`;
+
+      const rows = orders.flatMap((order) => {
+        const address = (order.address || '').replace(/,/g, ' ');
+
+        const items = order.items?.length
+          ? order.items
+          : [{ name: '-', weight: '-', qty: 0, price: 0 }];
+
+        return items.map((item) =>
+          [
+            order.order_id,
+            order.created_at,
+            order.name,
+            order.email,
+            order.phone,
+            address,
+            order.city,
+            order.pincode,
+            item.name,
+            item.weight,
+            item.qty,
+            item.price,
+            (item.price || 0) * (item.qty || 0),
+            order.payment_method,
+            order.payment_status,
+            order.razorpay_payment_id || '',
+            order.status,
+            order.total,
+          ].map(escapeCsv).join(',')
+        );
       }).join('\n');
-      return new Response(head + rows, { headers: { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment; filename=avani-orders.csv' } });
+
+      return new Response(head + rows, {
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition':
+            'attachment; filename="avani-orders.csv"',
+          'Cache-Control': 'no-store',
+        },
+      });
     }
 
     return json({ error: 'Not found' }, 404);
-  } catch (e) {
-    console.error('API GET error:', e);
-    return json({ error: e.message }, 500);
+
+  } catch (error) {
+    console.error('[API GET] Error:', error);
+
+    return json(
+      { error: 'Something went wrong. Please try again.' },
+      500
+    );
   }
 }
+
+// ============================================================
+// POST
+// ============================================================
 
 async function POST(request, { params }) {
   const path = (params?.path || []).join('/');
+
   try {
     const body = await request.json().catch(() => ({}));
 
-    // ===== USER AUTH =====
+    // --------------------------------------------------------
+    // USER SIGNUP
+    // --------------------------------------------------------
+
     if (path === 'auth/signup') {
-  const { name, email, password, phone } = body;
+      const { name, email, password, phone } = body;
 
-  if (!name || !email || !password) {
-    return json({ error: 'Name, email & password required' }, 400);
-  }
+      if (
+        typeof name !== 'string' ||
+        typeof email !== 'string' ||
+        typeof password !== 'string' ||
+        !name.trim() ||
+        !email.trim() ||
+        !password
+      ) {
+        return json({
+          error: 'Name, email and password are required',
+        }, 400);
+      }
 
-  if (password.length < 6) {
-    return json({ error: 'Password must be at least 6 characters' }, 400);
-  }
+      if (name.trim().length > 100) {
+        return json({ error: 'Name is too long' }, 400);
+      }
 
-  const db = await getDb();
-  const lower = email.trim().toLowerCase();
+      if (!validEmail(email)) {
+        return json({ error: 'Invalid email address' }, 400);
+      }
 
-  const exists = await db.collection('users').findOne({
-    email: lower,
-  });
+      if (password.length < 8 || password.length > 128) {
+        return json({
+          error: 'Password must be between 8 and 128 characters',
+        }, 400);
+      }
 
-  if (exists) {
-    return json({ error: 'Email already registered' }, 400);
-  }
+      if (
+        phone &&
+        (typeof phone !== 'string' || phone.length > 20)
+      ) {
+        return json({ error: 'Invalid phone number' }, 400);
+      }
 
-  const user_id = uuidv4();
-  const password_hash = await hashPassword(password);
+      const db = await getDb();
+      const lower = email.trim().toLowerCase();
 
-  const user = {
-    _id: uuidv4(),
-    user_id,
-    name: name.trim(),
-    email: lower,
-    phone: phone || '',
-    password_hash,
-    created_at: new Date().toISOString(),
-  };
+      const exists = await db.collection('users').findOne({
+        email: lower,
+      });
 
-  await db.collection('users').insertOne(user);
+      if (exists) {
+        return json({ error: 'Email already registered' }, 409);
+      }
 
-  const token = signToken({
-    uid: user_id,
-    role: 'user',
-  });
+      const userId = uuidv4();
+      const passwordHash = await hashPassword(password);
 
-  setAuthCookie(token);
+      const user = {
+        _id: uuidv4(),
+        user_id: userId,
+        name: name.trim(),
+        email: lower,
+        phone: phone || '',
+        password_hash: passwordHash,
+        created_at: new Date().toISOString(),
+      };
 
-  // Send welcome email without delaying signup.
-  sendWelcomeEmail(user).catch(error =>
-    console.error('[email] welcome email failed:', error)
-  );
+      await db.collection('users').insertOne(user);
 
-  return json({
-    ok: true,
-    user: {
-      user_id,
-      name: user.name,
-      email: lower,
-      phone: user.phone,
-    },
-  });
-}
+      const token = signToken({
+        uid: userId,
+        role: 'user',
+      });
+
+      setAuthCookie(token);
+
+      sendWelcomeEmail(user).catch((error) => {
+        console.error('[email] Welcome email failed:', error);
+      });
+
+      return json({
+        ok: true,
+        user: {
+          user_id: userId,
+          name: user.name,
+          email: lower,
+          phone: user.phone,
+        },
+      });
+    }
+
+    // --------------------------------------------------------
+    // USER LOGIN
+    // --------------------------------------------------------
+
     if (path === 'auth/login') {
-  const { email, password } = body;
+      const { email, password } = body;
 
-  if (!email || !password) {
-    return json({ error: 'Email & password required' }, 400);
-  }
+      if (
+        typeof email !== 'string' ||
+        typeof password !== 'string' ||
+        !email.trim() ||
+        !password
+      ) {
+        return json({
+          error: 'Email and password required',
+        }, 400);
+      }
 
-  const db = await getDb();
+      const db = await getDb();
 
-  const u = await db.collection('users').findOne({
-    email: email.trim().toLowerCase(),
-  });
+      const user = await db.collection('users').findOne({
+        email: email.trim().toLowerCase(),
+      });
 
-  if (!u) {
-    return json({ error: 'Invalid credentials' }, 401);
-  }
+      if (!user) {
+        return json({ error: 'Invalid credentials' }, 401);
+      }
 
-  const ok = await comparePassword(password, u.password_hash);
+      const validPassword = await comparePassword(
+        password,
+        user.password_hash
+      );
 
-  if (!ok) {
-    return json({ error: 'Invalid credentials' }, 401);
-  }
+      if (!validPassword) {
+        return json({ error: 'Invalid credentials' }, 401);
+      }
 
-  const token = signToken({
-    uid: u.user_id,
-    role: 'user',
-  });
+      const token = signToken({
+        uid: user.user_id,
+        role: 'user',
+      });
 
-  setAuthCookie(token);
+      setAuthCookie(token);
 
-  // Send login security notification.
-  sendLoginAlertEmail(u).catch(error =>
-    console.error('[email] login alert failed:', error)
-  );
+      sendLoginAlertEmail(user).catch((error) => {
+        console.error('[email] Login alert failed:', error);
+      });
 
-  return json({
-    ok: true,
-    user: {
-      user_id: u.user_id,
-      name: u.name,
-      email: u.email,
-      phone: u.phone || '',
-    },
-  });
-}
+      return json({
+        ok: true,
+        user: {
+          user_id: user.user_id,
+          name: user.name,
+          email: user.email,
+          phone: user.phone || '',
+        },
+      });
+    }
+
+    // --------------------------------------------------------
+    // USER LOGOUT
+    // --------------------------------------------------------
+
     if (path === 'auth/logout') {
       clearAuthCookie('avani_token');
       return json({ ok: true });
     }
 
-    // ===== ADMIN AUTH =====
+    // --------------------------------------------------------
+    // ADMIN LOGIN
+    // --------------------------------------------------------
+
     if (path === 'admin/login') {
       const { email, password } = body;
+
+      if (
+        typeof email !== 'string' ||
+        typeof password !== 'string' ||
+        !email.trim() ||
+        !password
+      ) {
+        return json({
+          error: 'Email and password required',
+        }, 400);
+      }
+
       const db = await getDb();
-      const a = await db.collection('admins').findOne({ email: (email || '').toLowerCase() });
-      if (!a) return json({ error: 'Invalid credentials' }, 401);
-      const ok = await comparePassword(password, a.password_hash);
-      if (!ok) return json({ error: 'Invalid credentials' }, 401);
-      const token = signToken({ email: a.email, role: 'admin' });
+
+      const adminUser = await db.collection('admins').findOne({
+        email: email.trim().toLowerCase(),
+      });
+
+      if (!adminUser) {
+        return json({ error: 'Invalid credentials' }, 401);
+      }
+
+      const validPassword = await comparePassword(
+        password,
+        adminUser.password_hash
+      );
+
+      if (!validPassword) {
+        return json({ error: 'Invalid credentials' }, 401);
+      }
+
+      const token = signToken({
+        email: adminUser.email,
+        role: 'admin',
+      });
+
       setAuthCookie(token, 'avani_admin_token');
-      return json({ ok: true, admin: { email: a.email } });
+
+      return json({
+        ok: true,
+        admin: {
+          email: adminUser.email,
+        },
+      });
     }
+
+    // --------------------------------------------------------
+    // ADMIN LOGOUT
+    // --------------------------------------------------------
+
     if (path === 'admin/logout') {
       clearAuthCookie('avani_admin_token');
       return json({ ok: true });
     }
-    if (path?.startsWith('admin/order/') && path.endsWith('/status')) {
+
+    // --------------------------------------------------------
+    // ADMIN ORDER STATUS
+    // --------------------------------------------------------
+
+    if (
+      path?.startsWith('admin/order/') &&
+      path.endsWith('/status')
+    ) {
       const admin = await getCurrentAdmin();
-      if (!admin) return json({ error: 'Unauthorized' }, 401);
-      const order_id = path.split('/')[2];
+
+      if (!admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
+      if (
+        typeof body.status !== 'string' ||
+        !body.status.trim() ||
+        body.status.length > 40
+      ) {
+        return json({ error: 'Invalid order status' }, 400);
+      }
+
+      const orderId = decodeURIComponent(
+        path.split('/')[2] || ''
+      );
+
+      if (!orderId) {
+        return json({ error: 'Order ID required' }, 400);
+      }
+
       const db = await getDb();
-      await db.collection('orders').updateOne({ order_id }, { $set: { status: body.status } });
+
+      const result = await db.collection('orders').updateOne(
+        { order_id: orderId },
+        {
+          $set: {
+            status: body.status.trim(),
+            updated_at: new Date().toISOString(),
+          },
+        }
+      );
+
+      if (!result.matchedCount) {
+        return json({ error: 'Order not found' }, 404);
+      }
+
       return json({ ok: true });
     }
 
-    // ===== SHADOWFAX SHIPMENT CREATION =====
-    if (path.startsWith('admin/order/') && path.endsWith('/shipment')) {
-      const admin = await getCurrentAdmin();
-      if (!admin) return json({ error: 'Unauthorized' }, 401);
+    // --------------------------------------------------------
+    // SHADOWFAX SHIPMENT CREATION
+    // --------------------------------------------------------
 
-      const order_id = decodeURIComponent(path.split('/')[2] || '');
-      if (!order_id) return json({ error: 'Order ID required' }, 400);
+    if (
+      path.startsWith('admin/order/') &&
+      path.endsWith('/shipment')
+    ) {
+      const admin = await getCurrentAdmin();
+
+      if (!admin) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+
+      const orderId = decodeURIComponent(
+        path.split('/')[2] || ''
+      );
+
+      if (!orderId) {
+        return json({ error: 'Order ID required' }, 400);
+      }
 
       const db = await getDb();
       const orders = db.collection('orders');
-      const order = await orders.findOne({ order_id });
 
-      if (!order) return json({ error: 'Order not found' }, 404);
+      const order = await orders.findOne({
+        order_id: orderId,
+      });
+
+      if (!order) {
+        return json({ error: 'Order not found' }, 404);
+      }
 
       if (order.shipping?.awb_number) {
         return json({
@@ -308,7 +756,9 @@ async function POST(request, { params }) {
       const isPaid = order.payment_status === 'paid';
 
       if (!isCOD && !isPaid) {
-        return json({ error: 'Order payment is not confirmed' }, 400);
+        return json({
+          error: 'Order payment is not confirmed',
+        }, 400);
       }
 
       const requiredEnv = [
@@ -319,38 +769,58 @@ async function POST(request, { params }) {
         'SHADOWFAX_PICKUP_PINCODE',
       ];
 
-      const missing = requiredEnv.filter(key => !process.env[key]);
+      const missing = requiredEnv.filter(
+        (key) => !process.env[key]
+      );
+
       if (missing.length) {
         return json({
           error: `Missing Shadowfax configuration: ${missing.join(', ')}`,
         }, 500);
       }
 
-      const pickupPincode = Number(process.env.SHADOWFAX_PICKUP_PINCODE);
+      const pickupPincode = Number(
+        process.env.SHADOWFAX_PICKUP_PINCODE
+      );
+
       const customerPincode = Number(order.pincode);
-      const customerPhone = String(order.phone || '').replace(/\s/g, '');
+
+      const customerPhone = String(order.phone || '')
+        .replace(/\s/g, '');
 
       if (!/^[1-9]\d{5}$/.test(String(pickupPincode))) {
-        return json({ error: 'Invalid warehouse PIN code configuration' }, 500);
+        return json({
+          error: 'Invalid warehouse PIN code configuration',
+        }, 500);
       }
 
       if (!/^[1-9]\d{5}$/.test(String(customerPincode))) {
-        return json({ error: 'Customer PIN code is invalid' }, 400);
+        return json({
+          error: 'Customer PIN code is invalid',
+        }, 400);
       }
 
       if (!/^\+?\d{10,14}$/.test(customerPhone)) {
-        return json({ error: 'Customer phone number is invalid' }, 400);
+        return json({
+          error: 'Customer phone number is invalid',
+        }, 400);
       }
 
       if (!order.name || !order.address || !order.city) {
-        return json({ error: 'Customer name, address and city are required' }, 400);
+        return json({
+          error: 'Customer name, address and city are required',
+        }, 400);
       }
 
       if (!Array.isArray(order.items) || order.items.length === 0) {
-        return json({ error: 'Order has no products' }, 400);
+        return json({
+          error: 'Order has no products',
+        }, 400);
       }
 
-      const productValue = Number(order.subtotal || 0) - Number(order.discount || 0);
+      const productValue =
+        Number(order.subtotal || 0) -
+        Number(order.discount || 0);
 
       if (!Number.isFinite(productValue) || productValue < 0) {
         return json({ error: 'Invalid product value' }, 400);
@@ -371,18 +841,24 @@ async function POST(request, { params }) {
         },
       }));
 
-      if (productDetails.some(item =>
-        !item.sku_name || !Number.isFinite(item.price) ||
-        item.price < 0 || !Number.isFinite(item.additional_details.quantity) ||
-        item.additional_details.quantity < 1
-      )) {
-        return json({ error: 'One or more order items have invalid details' }, 400);
+      if (
+        productDetails.some((item) =>
+          !item.sku_name ||
+          !Number.isFinite(item.price) ||
+          item.price < 0 ||
+          !Number.isFinite(item.additional_details.quantity) ||
+          item.additional_details.quantity < 1
+        )
+      ) {
+        return json({
+          error: 'One or more order items have invalid details',
+        }, 400);
       }
 
-      // Atomically reserve this order to prevent concurrent shipment creation.
+      // Atomically reserve the order for shipment creation.
       const claim = await orders.updateOne(
         {
-          order_id,
+          order_id: orderId,
           'shipping.awb_number': { $exists: false },
           'shipping.status': { $nin: ['creating', 'created'] },
         },
@@ -391,7 +867,7 @@ async function POST(request, { params }) {
             shipping: {
               provider: 'shadowfax',
               status: 'creating',
-              client_order_id: order_id,
+              client_order_id: orderId,
               updated_at: new Date().toISOString(),
             },
           },
@@ -425,7 +901,7 @@ async function POST(request, { params }) {
         },
 
         order_details: {
-          client_order_id: order_id,
+          client_order_id: orderId,
           product_value: productValue,
           total_amount: Number(order.total),
           payment_mode: isCOD ? 'cod' : 'prepaid',
@@ -450,15 +926,21 @@ async function POST(request, { params }) {
       try {
         const shipment = await createShadowfaxForwardOrder(payload);
 
+        if (!shipment?.awb_number) {
+          throw new Error(
+            'Shadowfax did not return an AWB number.'
+          );
+        }
+
         await orders.updateOne(
-          { order_id },
+          { order_id: orderId },
           {
             $set: {
               'shipping.provider': 'shadowfax',
               'shipping.status': shipment.status || 'new',
               'shipping.awb_number': shipment.awb_number,
               'shipping.shadowfax_order_id': shipment.id,
-              'shipping.client_order_id': order_id,
+              'shipping.client_order_id': orderId,
               'shipping.created_at': new Date().toISOString(),
               'shipping.updated_at': new Date().toISOString(),
             },
@@ -474,7 +956,7 @@ async function POST(request, { params }) {
 
       } catch (error) {
         await orders.updateOne(
-          { order_id },
+          { order_id: orderId },
           {
             $set: {
               'shipping.status': 'failed',
@@ -484,203 +966,318 @@ async function POST(request, { params }) {
           }
         );
 
-        console.error('[Shadowfax] shipment creation failed:', error);
-        return json({ error: error.message }, 502);
+        console.error(
+          '[Shadowfax] Shipment creation failed:',
+          error
+        );
+
+        return json({
+          error: 'Shadowfax shipment creation failed. Check the shipment status before retrying.',
+        }, 502);
       }
     }
 
+    // --------------------------------------------------------
+    // COD ORDERS
+    // --------------------------------------------------------
 
-    // ===== ORDERS =====
-    
-// ===== ORDERS =====
-if (path === 'orders') {
-  // Require login before accepting an order
-  const user = await getCurrentUser();
-
-  if (!user) {
-    return json({ ok: false, error: 'Please log in to place an order' }, 401);
-  }
-
-  const {
-    name,
-    phone,
-    email,
-    address,
-    city,
-    pincode,
-    notes,
-    items,
-    subtotal,
-    delivery,
-    total,
-    payment_method,
-  } = body;
-
-  // Validate customer details
-  if (!name || !phone || !email || !address || !city || !pincode) {
-    return json({ ok: false, error: 'Please provide all required delivery details' }, 400);
-  }
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return json({ ok: false, error: 'Your cart is empty' }, 400);
-  }
-
-  // Only allow the payment methods currently supported
-  if (!['COD', 'UPI_DEMO'].includes(payment_method)) {
-    return json({ ok: false, error: 'Invalid payment method' }, 400);
-  }
-
-  // Validate order items
-  const validItems = items.every(item =>
-    item.id &&
-    item.name &&
-    Number.isFinite(Number(item.price)) &&
-    Number(item.price) >= 0 &&
-    Number.isInteger(Number(item.qty)) &&
-    Number(item.qty) > 0
-  );
-
-  if (!validItems) {
-    return json({ ok: false, error: 'Invalid product details in your order' }, 400);
-  }
-
-  const orderSubtotal = Number(subtotal);
-  const orderDelivery = Number(delivery);
-  const orderTotal = Number(total);
-
-  const calculatedSubtotal = items.reduce(
-    (sum, item) => sum + Number(item.price) * Number(item.qty),
-    0
-  );
-
-  if (
-    !Number.isFinite(orderSubtotal) ||
-    !Number.isFinite(orderDelivery) ||
-    !Number.isFinite(orderTotal) ||
-    Math.abs(orderSubtotal - calculatedSubtotal) > 0.01 ||
-    Math.abs(orderTotal - (orderSubtotal + orderDelivery)) > 0.01
-  ) {
-    return json({ ok: false, error: 'Invalid order amount' }, 400);
-  }
-
-  const isDemo = payment_method === 'UPI_DEMO';
-
-  const order_id =
-    'AVN-' +
-    Date.now().toString(36).toUpperCase() +
-    '-' +
-    Math.random().toString(36).slice(2, 6).toUpperCase();
-
-  const order = {
-    order_id,
-
-    // Always associate the order with the authenticated user
-    user_id: user.user_id,
-
-    name,
-    phone,
-    email,
-    address,
-    city,
-    pincode,
-    notes: notes || '',
-
-    items,
-    subtotal: orderSubtotal,
-    delivery: orderDelivery,
-    discount: 0,
-    total: orderTotal,
-
-    payment_method: isDemo ? 'UPI_DEMO' : 'COD',
-
-    // A demo QR is NOT proof of an actual payment
-    payment_status: isDemo ? 'demo' : 'cod',
-
-    status: 'placed',
-
-    razorpay_order_id: null,
-    razorpay_payment_id: null,
-
-    created_at: new Date().toISOString(),
-    _id: uuidv4(),
-  };
-
-  const db = await getDb();
-
-  await db.collection('orders').insertOne(order);
-
-  // Only send normal order confirmation emails for COD orders.
-  // Demo orders are stored for testing without notifying customers.
-  if (!isDemo) {
-    sendOrderEmails(order).catch(e =>
-      console.error('[email] fail', e)
-    );
-  }
-
-  console.log(
-    `[orders] ${isDemo ? 'DEMO' : 'COD'} order saved:`,
-    order_id
-  );
-
-  return json({
-    ok: true,
-    order_id,
-    order,
-  });
-}
-
-
-    // ===== RAZORPAY =====
-    if (path === 'razorpay/order') {
-      if (!RAZORPAY_ENABLED) return json({ error: 'Razorpay not configured. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.' }, 503);
-      const { amount, receipt } = body;
-      if (!amount || amount < 1) return json({ error: 'Invalid amount' }, 400);
-      const rzpOrder = await createRzpOrder({ amountInr: amount, receipt: receipt || `avn_${Date.now()}`, notes: { source: 'avani-checkout' } });
-      return json({ ok: true, order_id: rzpOrder.id, amount: rzpOrder.amount, currency: rzpOrder.currency, key_id: RAZORPAY_KEY_ID });
-    }
-    if (path === 'razorpay/verify') {
-      const { razorpay_order_id, razorpay_payment_id, razorpay_signature, order_payload } = body;
-      if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) return json({ error: 'Missing fields' }, 400);
-      const ok = verifySignature({ razorpay_order_id, razorpay_payment_id, razorpay_signature });
-      if (!ok) {
-        console.error('[razorpay] signature verification FAILED for', razorpay_payment_id);
-        return json({ ok: false, error: 'Signature verification failed' }, 400);
-      }
-      const db = await getDb();
-      // Idempotency: if an order already exists for this payment_id, return it without creating a duplicate
-      const existing = await db.collection('orders').findOne({ razorpay_payment_id });
-      if (existing) {
-        console.log('[razorpay] duplicate verify for payment', razorpay_payment_id, '— returning existing order', existing.order_id);
-        return json({ ok: true, order_id: existing.order_id, duplicate: true });
-      }
+    if (path === 'orders') {
       const user = await getCurrentUser();
-      const order_id = 'AVN-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+
+      if (!user) {
+        return json({
+          ok: false,
+          error: 'Please log in to place an order',
+        }, 401);
+      }
+
+      const {
+        name,
+        phone,
+        email,
+        address,
+        city,
+        pincode,
+        notes,
+        items,
+        payment_method,
+      } = body;
+
+      // Only COD is supported through this endpoint.
+      // Razorpay has dedicated order and verification routes.
+      if (payment_method !== 'COD') {
+        return json({
+          ok: false,
+          error: 'Invalid payment method',
+        }, 400);
+      }
+
+      // Validate customer details.
+      if (
+        typeof name !== 'string' ||
+        typeof phone !== 'string' ||
+        typeof email !== 'string' ||
+        typeof address !== 'string' ||
+        typeof city !== 'string' ||
+        typeof pincode !== 'string' ||
+        !name.trim() ||
+        !phone.trim() ||
+        !email.trim() ||
+        !address.trim() ||
+        !city.trim() ||
+        !pincode.trim()
+      ) {
+        return json({
+          ok: false,
+          error: 'Please provide all required delivery details',
+        }, 400);
+      }
+
+      if (
+        name.trim().length > 100 ||
+        address.trim().length > 500 ||
+        city.trim().length > 100
+      ) {
+        return json({
+          ok: false,
+          error: 'One or more delivery details are too long',
+        }, 400);
+      }
+
+      if (!validIndianPhone(phone)) {
+        return json({
+          ok: false,
+          error: 'Invalid phone number',
+        }, 400);
+      }
+
+      if (!validEmail(email)) {
+        return json({
+          ok: false,
+          error: 'Invalid email address',
+        }, 400);
+      }
+
+      if (!validPincode(pincode)) {
+        return json({
+          ok: false,
+          error: 'Invalid pincode',
+        }, 400);
+      }
+
+      if (
+        notes !== undefined &&
+        (typeof notes !== 'string' || notes.length > 500)
+      ) {
+        return json({
+          ok: false,
+          error: 'Invalid order notes',
+        }, 400);
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        return json({
+          ok: false,
+          error: 'Your cart is empty',
+        }, 400);
+      }
+
+      if (items.length > 50) {
+        return json({
+          ok: false,
+          error: 'Too many different products in one order',
+        }, 400);
+      }
+
+      // Rebuild the cart using server-side catalogue data.
+      // Never trust prices or product names sent by the browser.
+      const verifiedItems = [];
+      const seenIds = new Set();
+
+      for (const item of items) {
+        if (
+          !item ||
+          typeof item.id !== 'string' ||
+          !Number.isInteger(item.qty) ||
+          item.qty < 1 ||
+          item.qty > 100
+        ) {
+          return json({
+            ok: false,
+            error: 'Invalid product quantity or ID',
+          }, 400);
+        }
+
+        if (seenIds.has(item.id)) {
+          return json({
+            ok: false,
+            error: 'Duplicate products found in your cart',
+          }, 400);
+        }
+
+        seenIds.add(item.id);
+
+        const product = getProductById(item.id);
+
+        if (
+          !product ||
+          !Number.isFinite(product.price) ||
+          product.price <= 0
+        ) {
+          return json({
+            ok: false,
+            error: 'A product in your cart is unavailable',
+          }, 400);
+        }
+
+        verifiedItems.push({
+          id: product.id,
+          name: product.name,
+          weight: product.weight,
+          category: product.category,
+          price: product.price,
+          qty: item.qty,
+        });
+      }
+
+      // Calculate all amounts from trusted catalogue prices.
+      const subtotalPaise = verifiedItems.reduce(
+        (sum, item) =>
+          sum + Math.round(item.price * 100) * item.qty,
+        0
+      );
+
+      if (
+        !Number.isSafeInteger(subtotalPaise) ||
+        subtotalPaise <= 0
+      ) {
+        return json({
+          ok: false,
+          error: 'Invalid order amount',
+        }, 400);
+      }
+
+      const deliveryPaise =
+        subtotalPaise > 99900 ? 0 : 600;
+
+      const totalPaise = subtotalPaise + deliveryPaise;
+
+      const subtotal = subtotalPaise / 100;
+      const delivery = deliveryPaise / 100;
+      const total = totalPaise / 100;
+
+      const orderId =
+        'AVN-' +
+        Date.now().toString(36).toUpperCase() +
+        '-' +
+        Math.random().toString(36).slice(2, 6).toUpperCase();
+
       const order = {
-        order_id,
-        user_id: user ? user.user_id : null,
-        name: order_payload.name, phone: order_payload.phone, email: order_payload.email,
-        address: order_payload.address, city: order_payload.city, pincode: order_payload.pincode, notes: order_payload.notes || '',
-        items: order_payload.items || [], subtotal: order_payload.subtotal, delivery: order_payload.delivery,
-        discount: order_payload.discount || 0, total: order_payload.total,
-        payment_method: 'RAZORPAY', payment_status: 'paid', status: 'placed',
-        razorpay_order_id, razorpay_payment_id, razorpay_signature,
-        created_at: new Date().toISOString(),
         _id: uuidv4(),
+        order_id: orderId,
+
+        user_id: user.user_id,
+
+        name: name.trim(),
+        phone: phone.replace(/\s/g, ''),
+        email: email.trim().toLowerCase(),
+        address: address.trim(),
+        city: city.trim(),
+        pincode: pincode.trim(),
+        notes: (notes || '').trim(),
+
+        items: verifiedItems,
+
+        subtotal,
+        delivery,
+        discount: 0,
+        total,
+
+        payment_method: 'COD',
+        payment_status: 'cod',
+        status: 'placed',
+
+        razorpay_order_id: null,
+        razorpay_payment_id: null,
+
+        created_at: new Date().toISOString(),
       };
-      await db.collection('orders').insertOne(order);
-      console.log('[razorpay] payment verified & order saved:', order_id, 'payment:', razorpay_payment_id, '₹' + order.total);
-      sendOrderEmails(order).catch(e => console.error('[email] fail', e));
-      return json({ ok: true, order_id });
-    }
-    if (path === 'newsletter') {
+
       const db = await getDb();
-      await db.collection('newsletter').insertOne({ _id: uuidv4(), email: body.email, created_at: new Date().toISOString() });
+
+      await db.collection('orders').insertOne(order);
+
+      sendOrderEmails(order).catch((error) => {
+        console.error(
+          '[email] COD order email failed:',
+          error
+        );
+      });
+
+      console.log('[orders] COD order saved:', orderId);
+
+      return json({
+        ok: true,
+        order_id: orderId,
+        order,
+      });
+    }
+
+    // --------------------------------------------------------
+    // LEGACY RAZORPAY ROUTES REMOVED
+    // --------------------------------------------------------
+    // Use:
+    // POST /api/razorpay/order
+    // POST /api/razorpay/verify
+    //
+    // Those standalone routes validate the authenticated user,
+    // server-side prices, payment capture and payment attempts.
+
+    // --------------------------------------------------------
+    // NEWSLETTER
+    // --------------------------------------------------------
+
+    if (path === 'newsletter') {
+      if (
+        typeof body.email !== 'string' ||
+        !validEmail(body.email)
+      ) {
+        return json({
+          error: 'Please provide a valid email address',
+        }, 400);
+      }
+
+      const db = await getDb();
+
+      const email = body.email.trim().toLowerCase();
+
+      await db.collection('newsletter').updateOne(
+        { email },
+        {
+          $setOnInsert: {
+            _id: uuidv4(),
+            email,
+            created_at: new Date().toISOString(),
+          },
+        },
+        { upsert: true }
+      );
+
       return json({ ok: true });
     }
+
     return json({ error: 'Not found' }, 404);
-  } catch (e) {
-    console.error('API POST error:', e);
-    return json({ error: e.message }, 500);
+
+  } catch (error) {
+    console.error('[API POST] Error:', error);
+
+    return json(
+      {
+        ok: false,
+        error: 'Something went wrong. Please try again.',
+      },
+      500
+    );
   }
 }
 
