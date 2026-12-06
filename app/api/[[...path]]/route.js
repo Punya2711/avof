@@ -1,7 +1,7 @@
 
 import { NextResponse } from 'next/server';
 import { v4 as uuidv4 } from 'uuid';
-
+import crypto from 'crypto';
 import { createShadowfaxForwardOrder } from '@/lib/shadowfax';
 import { createShadowfaxExcel } from '@/lib/shadowfaxExcel';
 
@@ -29,6 +29,7 @@ import {
   sendOrderEmails,
   sendWelcomeEmail,
   sendLoginAlertEmail,
+  sendPasswordResetEmail,
 } from '@/lib/email';
 
 function json(data, status = 200) {
@@ -444,6 +445,151 @@ async function POST(request, { params }) {
 
   try {
     const body = await request.json().catch(() => ({}));
+
+  if (path === 'auth/forgot-password') {
+    const genericMessage =
+      'If an account exists with that email, a password reset link has been sent.';
+
+    const email =
+      typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return NextResponse.json({ ok: true, message: genericMessage });
+    }
+
+    const db = await getDb();
+    const users = db.collection('users');
+    const user = await users.findOne({ email });
+
+    if (user) {
+      const now = Date.now();
+      const lastRequest = user.password_reset_requested_at
+        ? new Date(user.password_reset_requested_at).getTime()
+        : 0;
+
+      // Allow only one reset email per minute per account.
+      if (!lastRequest || now - lastRequest >= 60_000) {
+        const token = crypto.randomBytes(32).toString('hex');
+
+        const tokenHash = crypto
+          .createHash('sha256')
+          .update(token)
+          .digest('hex');
+
+        const expiresAt = new Date(now + 30 * 60 * 1000);
+
+        await users.updateOne(
+          { _id: user._id },
+          {
+            $set: {
+              password_reset_token_hash: tokenHash,
+              password_reset_expires_at: expiresAt,
+              password_reset_requested_at: new Date(now),
+            },
+          }
+        );
+
+        const baseUrl = (
+          process.env.NEXT_PUBLIC_BASE_URL || new URL(request.url).origin
+        ).replace(/\/$/, '');
+
+        const resetUrl =
+          `${baseUrl}/reset-password?token=${encodeURIComponent(token)}`;
+
+        await sendPasswordResetEmail(user, resetUrl);
+      }
+    }
+
+    return NextResponse.json({ ok: true, message: genericMessage });
+  }
+
+  if (path === 'auth/reset-password') {
+    const { token, password } = body;
+
+    if (
+      typeof token !== 'string' ||
+      !/^[a-f0-9]{64}$/i.test(token)
+    ) {
+      return NextResponse.json(
+        { ok: false, message: 'Invalid or expired reset link.' },
+        { status: 400 }
+      );
+    }
+
+    if (
+      typeof password !== 'string' ||
+      password.length < 8 ||
+      password.length > 128
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          message: 'Password must be between 8 and 128 characters.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const tokenHash = crypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex');
+
+    const db = await getDb();
+    const users = db.collection('users');
+
+    const user = await users.findOne({
+      password_reset_token_hash: tokenHash,
+      password_reset_expires_at: { $gt: new Date() },
+    });
+
+    if (!user) {
+      return NextResponse.json(
+        {
+          ok: false,
+          message: 'This reset link is invalid or expired. Please request a new one.',
+        },
+        { status: 400 }
+      );
+    }
+
+    const passwordHash = await hashPassword(password);
+
+    const result = await users.updateOne(
+      {
+        _id: user._id,
+        password_reset_token_hash: tokenHash,
+        password_reset_expires_at: { $gt: new Date() },
+      },
+      {
+        $set: {
+          password_hash: passwordHash,
+          password_updated_at: new Date().toISOString(),
+        },
+        $unset: {
+          password_reset_token_hash: '',
+          password_reset_expires_at: '',
+          password_reset_requested_at: '',
+        },
+      }
+    );
+
+    if (result.modifiedCount !== 1) {
+      return NextResponse.json(
+        {
+          ok: false,
+          message: 'This reset link is invalid or expired. Please request a new one.',
+        },
+        { status: 400 }
+      );
+    }
+
+    return NextResponse.json({
+      ok: true,
+      message: 'Password updated successfully. Please log in.',
+    });
+  }
+
 
     // --------------------------------------------------------
     // USER SIGNUP
