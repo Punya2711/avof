@@ -1027,7 +1027,7 @@ async function POST(request, { params }) {
       }
 
       const pickup = {
-        pickup_type: 'warehouse',
+        pickup_type: 'seller',
         name: process.env.SHADOWFAX_PICKUP_NAME,
         contact: process.env.SHADOWFAX_PICKUP_CONTACT,
         address_line_1: process.env.SHADOWFAX_PICKUP_ADDRESS,
@@ -1036,7 +1036,7 @@ async function POST(request, { params }) {
       };
 
       const payload = {
-        order_type: 'warehouse',
+        order_type: 'marketplace',
 
         customer_details: {
           name: order.name,
@@ -1058,7 +1058,7 @@ async function POST(request, { params }) {
         pickup_details: pickup,
 
         return_details: {
-          return_type: 'origin',
+          return_type: 'seller',
           address_line_1: process.env.SHADOWFAX_PICKUP_ADDRESS,
           city: process.env.SHADOWFAX_PICKUP_CITY,
           pincode: pickupPincode,
